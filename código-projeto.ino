@@ -1,150 +1,436 @@
+
 #include <SPI.h>
 #include <MFRC522.h>
 #include <Servo.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
 
-// Definição de Pinos baseada na imagem do circuito do Wokwi
+// =============================================
+// DEFINICAO DOS PINOS
+// =============================================
+
 #define RST_PIN 9
 #define SS_PIN 10
+
 #define LED_VERDE_PIN 7
 #define LED_VERMELHO_PIN 6
+
 #define SERVO_PIN 3
+#define BUZZER_PIN 4
 
-MFRC522 mfrc522(SS_PIN, RST_PIN); // Instância do leitor RFID
-Servo meuServo;                    // Instância do Servo Motor
+// =============================================
+// INSTANCIAS DOS COMPONENTES
+// =============================================
 
-// Máquina de Estados de Operação
+MFRC522 mfrc522(SS_PIN, RST_PIN);
+Servo meuServo;
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// =============================================
+// CARTOES AUTORIZADOS
+// =============================================
+
+struct Cartao {
+  byte uid[10];
+  byte tamanho;
+};
+
+Cartao cartoesAutorizados[] = {
+
+  {{0x11, 0x22, 0x33, 0x44}, 4},
+  {{0x15, 0x79, 0x13, 0x62, 0x94}, 5},
+  {{0x15, 0x84, 0x82, 0x63, 0x58}, 5},
+  {{0x15, 0x79, 0x74, 0x01, 0x34}, 5},
+  {{0x15, 0x81, 0x07, 0x46, 0x30}, 5},
+  {{0x15, 0x79, 0x46, 0x88, 0x22}, 5}
+
+};
+
+const byte quantidadeCartoes =
+  sizeof(cartoesAutorizados) / sizeof(cartoesAutorizados[0]);
+
+// =============================================
+// MAQUINA DE ESTADOS
+// =============================================
+
 enum Estados {
   ESTADO_AGUARDANDO,
   ESTADO_AUTORIZADO,
   ESTADO_NEGADO,
-  ESTADO_BLOQUEADO // Diferencial: Bloqueio temporário por segurança após tentativas falhas
+  ESTADO_BLOQUEADO
 };
 
 Estados estadoAtual = ESTADO_AGUARDANDO;
 
-// Variáveis de Temporização (Sem uso de delay bloqueante)
-unsigned long tempoAnterior = 0;
-const unsigned long tempoAberto = 3000;   // Porta aberta por 3 segundos
-const unsigned long tempoNegado = 2000;   // Alerta negado por 2 segundos
-const unsigned long tempoBloqueio = 5000; // Bloqueio de segurança por 5 segundos
+// =============================================
+// TEMPORIZACAO
+// =============================================
 
-// Controle de Tentativas e Tratamento de Sinais
+unsigned long tempoAnterior = 0;
+
+const unsigned long tempoAberto = 3000;
+const unsigned long tempoNegado = 2000;
+const unsigned long tempoBloqueio = 5000;
+
+// =============================================
+// TENTATIVAS INVALIDAS
+// =============================================
+
 int tentativasInvalidas = 0;
 const int maxTentativas = 3;
 
-// Definição do UID do Cartão/Chaveiro Autorizado
-// (Ajuste conforme o cartão que você escolher no Wokwi, ex: Cartão Verde)
-byte tagAutorizada[4] = { 0x11, 0x22, 0x33, 0x44 }; 
+// =============================================
+// BUZZER
+// =============================================
+
+void buzzerSucesso() {
+  tone(BUZZER_PIN, 1500, 200);
+}
+
+void buzzerErro() {
+  tone(BUZZER_PIN, 1000, 200);
+}
+
+void buzzerBloqueio() {
+
+  for (int i = 0; i < 3; i++) {
+    tone(BUZZER_PIN, 1500, 150);
+    delay(250);
+  }
+
+}
+
+// =============================================
+// LCD
+// =============================================
+
+void lcdInicial() {
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Sistema iniciado");
+
+  lcd.setCursor(0, 1);
+  lcd.print("Aproxime cartao");
+
+}
+
+void lcdAutorizado() {
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("ACESSO LIBERADO");
+
+  lcd.setCursor(0, 1);
+  lcd.print("Bem-vindo!");
+
+}
+
+void lcdNegado() {
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("ACESSO NEGADO!");
+
+  lcd.setCursor(0, 1);
+  lcd.print("Cartao invalido");
+
+}
+
+void lcdBloqueado(int segundosRestantes) {
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("SISTEMA TRAVADO");
+
+  lcd.setCursor(0, 1);
+  lcd.print("Aguarde ");
+  lcd.print(segundosRestantes);
+  lcd.print(" seg");
+
+}
+
+// =============================================
+// MOSTRAR UID
+// =============================================
+
+void mostrarUID() {
+
+  Serial.print("UID do cartao: ");
+
+  for (byte i = 0; i < mfrc522.uid.size; i++) {
+
+    if (mfrc522.uid.uidByte[i] < 0x10) {
+      Serial.print("0");
+    }
+
+    Serial.print(mfrc522.uid.uidByte[i], HEX);
+    Serial.print(" ");
+
+  }
+
+  Serial.println();
+
+}
+
+// =============================================
+// COMPARAR UID
+// =============================================
+
+bool compararUID(byte *uidLido, byte tamanhoLido) {
+
+  for (byte c = 0; c < quantidadeCartoes; c++) {
+
+    if (tamanhoLido != cartoesAutorizados[c].tamanho) {
+      continue;
+    }
+
+    bool encontrado = true;
+
+    for (byte i = 0; i < tamanhoLido; i++) {
+
+      if (uidLido[i] != cartoesAutorizados[c].uid[i]) {
+        encontrado = false;
+        break;
+      }
+
+    }
+
+    if (encontrado) {
+      return true;
+    }
+
+  }
+
+  return false;
+
+}
+
+// =============================================
+// CONFIGURACAO INICIAL
+// =============================================
 
 void setup() {
+
   Serial.begin(9600);
-  SPI.begin();          // Inicializa barramento SPI
-  mfrc522.PCD_Init();   // Inicializa leitor MFRC522
+
+  SPI.begin();
+  mfrc522.PCD_Init();
+
+  lcd.init();
+  lcd.backlight();
 
   pinMode(LED_VERDE_PIN, OUTPUT);
   pinMode(LED_VERMELHO_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
 
   meuServo.attach(SERVO_PIN);
-  meuServo.write(0); // Posição inicial: Tranca fechada (0 graus)
+  meuServo.write(0);
 
   digitalWrite(LED_VERDE_PIN, LOW);
   digitalWrite(LED_VERMELHO_PIN, LOW);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  lcdInicial();
 
   Serial.println("=========================================");
-  Serial.println(" Sistema de Controle de Acesso Iniciado ");
-  Serial.println(" Aproximar cartao ou chaveiro...");
+  Serial.println(" SISTEMA DE CONTROLE DE ACESSO INICIADO ");
   Serial.println("=========================================");
+
+  Serial.print("Cartoes cadastrados: ");
+  Serial.println(quantidadeCartoes);
+
+  Serial.println("Aproxime seu cartao RFID...");
+  Serial.println("=========================================");
+
+  delay(2000);
+
+  lcdInicial();
+
 }
 
+// =============================================
+// LOOP PRINCIPAL
+// =============================================
+
 void loop() {
+
   unsigned long tempoAtual = millis();
 
-  // Tratamento de falha: Verifica se o leitor RFID está conectado corretamente
-  byte versaoLeitor = mfrc522.PCD_ReadRegister(mfrc522.VersionReg);
-  if (versaoLeitor == 0x00 || versaoLeitor == 0xFF) {
-    Serial.println("ERRO CRITICO: Leitor RFID desconectado ou com falha de comunicacao!");
-    // Pisca o LED vermelho rapidamente para indicar pane no hardware
-    digitalWrite(LED_VERMELHO_PIN, (tempoAtual / 250) % 2); 
-    digitalWrite(LED_VERDE_PIN, LOW);
-    return; // Interrompe o ciclo atual até que o hardware retorne
-  }
+  // Declarada aqui para ser acessivel em todos os estados
+  static int ultimoSegundoExibido = -1;
 
-  // Execução da Máquina de Estados Principal
   switch (estadoAtual) {
-    
+
+    // =========================================
+    // AGUARDANDO CARTAO
+    // =========================================
+
     case ESTADO_AGUARDANDO:
+
       digitalWrite(LED_VERDE_PIN, LOW);
       digitalWrite(LED_VERMELHO_PIN, LOW);
 
-      // Verifica se há um novo cartão presente e realiza a leitura do UID com estabilidade
-      if (mfrc522.PICC_IsNewCardPresent() && mfrc522.PICC_ReadCardSerial()) {
-        
-        // Compara o UID lido com o UID autorizado cadastrado
-        if (compararUID(mfrc522.uid.uidByte, tagAutorizada)) {
-          Serial.println("[AUTORIZADO] Acesso liberado. Bem-vindo!");
-          tentativasInvalidas = 0; // Reseta as tentativas falhas após sucesso
-          meuServo.write(90);      // Abre o servo motor (90 graus)
+      if (
+        mfrc522.PICC_IsNewCardPresent() &&
+        mfrc522.PICC_ReadCardSerial()
+      ) {
+
+        mostrarUID();
+
+        if (
+          compararUID(
+            mfrc522.uid.uidByte,
+            mfrc522.uid.size
+          )
+        ) {
+
+          Serial.println("[AUTORIZADO] Acesso liberado!");
+
+          tentativasInvalidas = 0;
+
+          meuServo.write(90);
           digitalWrite(LED_VERDE_PIN, HIGH);
+
+          buzzerSucesso();
+          lcdAutorizado();
+
           tempoAnterior = tempoAtual;
+
           estadoAtual = ESTADO_AUTORIZADO;
+
         } else {
-          Serial.println("[NEGADO] Identificador nao cadastrado!");
+
+          Serial.println("[NEGADO] Cartao nao cadastrado!");
+
+          buzzerErro();
+          lcdNegado();
+
           digitalWrite(LED_VERMELHO_PIN, HIGH);
+
           tentativasInvalidas++;
+
           tempoAnterior = tempoAtual;
-          
-          // Diferencial: Entra em modo de bloqueio se exceder o limite de erros
+
           if (tentativasInvalidas >= maxTentativas) {
-            Serial.println("[SEGURANCA] Muitas falhas consecutivas! Sistema temporariamente bloqueado.");
+
+            Serial.println("[SEGURANCA] Sistema bloqueado!");
+
+            lcdBloqueado(5);
+            buzzerBloqueio();
+
+            ultimoSegundoExibido = 5;
+
+            // Reinicia a contagem apos os bips
+            tempoAnterior = millis();
+
             estadoAtual = ESTADO_BLOQUEADO;
+
           } else {
+
             estadoAtual = ESTADO_NEGADO;
+
           }
+
         }
-        mfrc522.PICC_HaltA(); // Encerra a comunicação com o cartão atual para evitar leituras repetidas
+
+        mfrc522.PICC_HaltA();
+        mfrc522.PCD_StopCrypto1();
+
       }
+
       break;
+
+    // =========================================
+    // ACESSO AUTORIZADO
+    // =========================================
 
     case ESTADO_AUTORIZADO:
-      // Mantém a porta aberta e o LED verde ligado sem travar o código (sem delay)
+
       if (tempoAtual - tempoAnterior >= tempoAberto) {
-        meuServo.write(0); // Retorna o servo para a posição trancada (0 graus)
+
+        meuServo.write(0);
+
         digitalWrite(LED_VERDE_PIN, LOW);
+
         estadoAtual = ESTADO_AGUARDANDO;
-        Serial.println("[INFO] Porta fechada. Aguardando proximo cartao...");
+
+        Serial.println("[INFO] Porta fechada.");
+        Serial.println("Aguardando proximo cartao...");
+
+        lcdInicial();
+
       }
+
       break;
+
+    // =========================================
+    // ACESSO NEGADO
+    // =========================================
 
     case ESTADO_NEGADO:
-      // Mantém o LED vermelho aceso pelo tempo estipulado sem usar delay
+
       if (tempoAtual - tempoAnterior >= tempoNegado) {
+
         digitalWrite(LED_VERMELHO_PIN, LOW);
+
         estadoAtual = ESTADO_AGUARDANDO;
+
         Serial.println("[INFO] Aguardando proximo cartao...");
+
+        lcdInicial();
+
       }
+
       break;
 
-    case ESTADO_BLOQUEADO:
-      // Diferencial: Pisca o LED vermelho em alerta contínuo durante o bloqueio de segurança
-      digitalWrite(LED_VERMELHO_PIN, (tempoAtual / 500) % 2);
-      
-      // Libera o bloqueio após o tempo estipulado
-      if (tempoAtual - tempoAnterior >= tempoBloqueio) {
+    // =========================================
+    // SISTEMA BLOQUEADO
+    // =========================================
+
+    case ESTADO_BLOQUEADO: {
+
+      digitalWrite(
+        LED_VERMELHO_PIN,
+        (tempoAtual / 500) % 2
+      );
+
+      unsigned long tempoDecorrido =
+        tempoAtual - tempoAnterior;
+
+      if (tempoDecorrido < tempoBloqueio) {
+
+        int segundosRestantes =
+          (tempoBloqueio - tempoDecorrido + 999) / 1000;
+
+        if (segundosRestantes != ultimoSegundoExibido) {
+
+          lcdBloqueado(segundosRestantes);
+
+          ultimoSegundoExibido = segundosRestantes;
+
+        }
+
+      } else {
+
         digitalWrite(LED_VERMELHO_PIN, LOW);
-        tentativasInvalidas = 0;
-        estadoAtual = ESTADO_AGUARDANDO;
-        Serial.println("[INFO] Bloqueio encerrado. Sistema normalizado.");
-      }
-      break;
-  }
-}
 
-// Função auxiliar para comparar bytes do UID do cartão lido com o cadastrado
-bool compararUID(byte *uidLido, byte *uidAutorizado) {
-  for (byte i = 0; i < 4; i++) {
-    if (uidLido[i] != uidAutorizado[i]) {
-      return false;
+        tentativasInvalidas = 0;
+
+        ultimoSegundoExibido = -1;
+
+        estadoAtual = ESTADO_AGUARDANDO;
+
+        Serial.println("[INFO] Bloqueio encerrado.");
+        Serial.println("Sistema normalizado.");
+
+        lcdInicial();
+
+      }
+
+      break;
     }
+
   }
-  return true;
+
 }
